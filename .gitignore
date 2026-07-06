@@ -1,0 +1,9 @@
+.genotek-export.json
+scripts/.genotek-export.json
+files/.export-state/
+genotek_archives/*
+genotek_photos/*
+scripts/export_gedcom.py
+scripts/export_polyakov.py
+scripts/PLAN_export.md
+PLAN.md
