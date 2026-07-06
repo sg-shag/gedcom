@@ -17,6 +17,7 @@ import getpass
 import json
 import os
 import re
+import socket
 import sys
 import time
 from collections import defaultdict
@@ -28,10 +29,13 @@ BASE = Path(__file__).resolve().parent.parent
 FILES_DIR = BASE / "files"
 STATE_DIR = FILES_DIR / ".export-state"
 OUTPUT_PATH = BASE / "export.ged"
+TREE_CACHE_PATH = STATE_DIR / "tree.json"
 CONFIG_PATHS = [
     BASE / ".genotek-export.json",
     BASE / "scripts" / ".genotek-export.json",
 ]
+
+API_CALL_COUNTER = 0
 
 GEDCOM_MONTHS = {
     1: "JAN",
@@ -64,6 +68,26 @@ ATTACHMENT_EVENT_TYPES = {"file", "image"}
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Export Genotek tree to GEDCOM")
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Choose run mode interactively",
+    )
+    parser.add_argument(
+        "--from-state",
+        action="store_true",
+        help="Generate GEDCOM from cached state only (no API calls)",
+    )
+    parser.add_argument(
+        "--phases",
+        default="tree,comments,gedcom",
+        help="Comma-separated phases: tree,comments,files,gedcom",
+    )
+    parser.add_argument(
+        "--refresh-tree",
+        action="store_true",
+        help="Force tree refresh from API instead of reusing cached tree",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -137,6 +161,35 @@ def parse_args():
         default=30,
         help="Timeout in seconds for each per-card comments request",
     )
+    parser.add_argument(
+        "--comments-retries",
+        type=int,
+        default=2,
+        help="Retries for per-card comments request when API returns an error",
+    )
+    parser.add_argument(
+        "--comments-start-index",
+        type=int,
+        help="1-based card index to start comments phase from (overrides resume point if larger)",
+    )
+    parser.add_argument(
+        "--comments-end-index",
+        type=int,
+        help="1-based card index to stop comments phase at (for targeted refetch)",
+    )
+    parser.add_argument(
+        "--resume-comments",
+        dest="resume_comments",
+        action="store_true",
+        default=True,
+        help="Resume comments phase from saved card_progress.json when possible",
+    )
+    parser.add_argument(
+        "--no-resume-comments",
+        dest="resume_comments",
+        action="store_false",
+        help="Restart comments phase from the first card",
+    )
     return parser.parse_args()
 
 
@@ -145,7 +198,7 @@ def load_json(path):
         return json.load(handle)
 
 
-def load_config(args):
+def load_config(args, require_auth=True):
     config = {}
     candidate_paths = []
     if args.config:
@@ -181,6 +234,13 @@ def load_config(args):
             "config_path": config.get("_config_path"),
         }
 
+    if not require_auth:
+        return {
+            "patient_id": str(patient_id) if patient_id else None,
+            "submitter_name": submitter_name,
+            "config_path": config.get("_config_path"),
+        }
+
     if args.no_prompt:
         raise RuntimeError("Missing Genotek credentials and prompting is disabled")
 
@@ -199,19 +259,57 @@ def load_config(args):
 
 
 def api(method, path, data=None, timeout=30, token=None):
+    global API_CALL_COUNTER
+    API_CALL_COUNTER += 1
+    call_id = API_CALL_COUNTER
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(data).encode() if data is not None else None
     request = Request(f"https://lk2-back.genotek.ru{path}", data=body, headers=headers, method=method)
+    started = time.time()
+    print(f"[api:{call_id}] {method} {path}")
     try:
         with urlopen(request, timeout=timeout) as response:
             payload = response.read()
+            status = getattr(response, "status", 200)
+            print(f"[api:{call_id}] OK {status} in {time.time() - started:.2f}s")
             return json.loads(payload) if payload else None
     except HTTPError as exc:
-        return {"_error": f"HTTP {exc.code}", "_body": exc.read().decode(errors="replace")[:500]}
+        body_preview = exc.read().decode(errors="replace")[:500]
+        print(f"[api:{call_id}] FAIL HTTP {exc.code} in {time.time() - started:.2f}s")
+        return {"_error": f"HTTP {exc.code}", "_body": body_preview}
     except URLError as exc:
+        print(f"[api:{call_id}] FAIL URL error in {time.time() - started:.2f}s: {exc.reason}")
         return {"_error": f"URL error: {exc.reason}"}
+    except (TimeoutError, socket.timeout) as exc:
+        print(f"[api:{call_id}] FAIL timeout in {time.time() - started:.2f}s: {exc}")
+        return {"_error": f"timeout: {exc}"}
+
+
+def api_download_bytes(path, timeout=30, token=None):
+    global API_CALL_COUNTER
+    API_CALL_COUNTER += 1
+    call_id = API_CALL_COUNTER
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(f"https://lk2-back.genotek.ru{path}", headers=headers)
+    started = time.time()
+    print(f"[api:{call_id}] GET {path}")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            data = response.read()
+            status = getattr(response, "status", 200)
+            print(f"[api:{call_id}] OK {status} in {time.time() - started:.2f}s")
+            return data
+    except HTTPError as exc:
+        body_preview = exc.read().decode(errors="replace")[:200]
+        print(f"[api:{call_id}] FAIL HTTP {exc.code} in {time.time() - started:.2f}s")
+        raise RuntimeError(f"HTTP {exc.code}: {body_preview}") from exc
+    except URLError as exc:
+        print(f"[api:{call_id}] FAIL URL error in {time.time() - started:.2f}s: {exc.reason}")
+        raise RuntimeError(f"URL error: {exc.reason}") from exc
 
 
 def login(config):
@@ -224,14 +322,10 @@ def login(config):
         "not_remember": False,
         "application": "web",
     }
-    request = Request(
-        "https://lk2-back.genotek.ru/api/v1/auth",
-        data=json.dumps(auth_payload).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urlopen(request, timeout=30) as response:
-        data = json.loads(response.read())
+    data = api("POST", "/api/v1/auth", auth_payload, timeout=30)
+    if not isinstance(data, dict) or "_error" in data:
+        message = data.get("_error") if isinstance(data, dict) else "unknown auth error"
+        raise RuntimeError(f"Failed to login: {message}")
 
     token = data["user"]["access_token"]
     patient_id = config.get("patient_id") or str(data["user"]["current_patient_id"])
@@ -241,6 +335,75 @@ def login(config):
 def ensure_runtime_dirs():
     FILES_DIR.mkdir(exist_ok=True)
     STATE_DIR.mkdir(exist_ok=True)
+
+
+def parse_phase_list(raw_value):
+    allowed = {"tree", "comments", "files", "gedcom"}
+    phases = []
+    for value in (raw_value or "").split(","):
+        phase = value.strip().lower()
+        if not phase:
+            continue
+        if phase not in allowed:
+            raise RuntimeError(f"Unknown phase: {phase}")
+        if phase not in phases:
+            phases.append(phase)
+    return phases
+
+
+def resolve_phase_plan(args):
+    if args.from_state:
+        return ["gedcom"]
+    if args.download_only:
+        return ["files"]
+    if args.manifest_only:
+        return ["tree", "comments"]
+
+    phases = parse_phase_list(args.phases)
+    if not phases:
+        phases = ["tree", "comments", "gedcom"]
+
+    if args.download_files and "files" not in phases:
+        if "gedcom" in phases:
+            phases.insert(phases.index("gedcom"), "files")
+        else:
+            phases.append("files")
+    return phases
+
+
+def write_tree_cache(patient_id, tree):
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "patient_id": str(patient_id),
+        "tree": tree,
+    }
+    with TREE_CACHE_PATH.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+
+
+def load_tree_cache(patient_id):
+    if not TREE_CACHE_PATH.exists():
+        return None
+    payload = load_json(TREE_CACHE_PATH)
+    if str(payload.get("patient_id")) != str(patient_id):
+        return None
+    tree = payload.get("tree")
+    if not isinstance(tree, dict):
+        return None
+    return tree
+
+
+def get_tree_with_cache(token, patient_id, timeout_seconds, refresh=False):
+    if not refresh:
+        cached_tree = load_tree_cache(patient_id)
+        if cached_tree:
+            print(f"Using cached tree from {TREE_CACHE_PATH}")
+            return cached_tree
+    print("Fetching tree from API...")
+    tree = load_tree(token, patient_id, timeout_seconds)
+    write_tree_cache(patient_id, tree)
+    print(f"Saved tree cache to {TREE_CACHE_PATH}")
+    return tree
 
 
 def fdate(date_list):
@@ -402,19 +565,73 @@ def load_card_exports(
     delay_seconds,
     progress_interval,
     comments_timeout,
+    comments_retries,
+    resume_start,
+    comments_end,
+    initial_person_notes,
+    initial_card_attachments,
+    initial_attachment_manifest,
 ):
-    person_notes = {}
-    card_attachments = {}
-    attachment_manifest = {}
+    person_notes = dict(initial_person_notes or {})
+    card_attachments = dict(initial_card_attachments or {})
+    attachment_manifest = dict(initial_attachment_manifest or {})
+    bulk_comments_by_node = {}
     total_cards = len(person_nodes)
+    if resume_start > total_cards:
+        resume_start = total_cards
+    if comments_end is None or comments_end > total_cards:
+        comments_end = total_cards
+    if comments_end < resume_start:
+        print(f"  nothing to process: start={resume_start} end={comments_end}")
+        return person_notes, card_attachments, attachment_manifest
+
+    if resume_start > 1:
+        print(f"  resuming comments from card {resume_start}/{total_cards}")
+
     for index, person_id in enumerate(person_nodes, start=1):
-        comments = api(
-            "POST",
-            f"/api/v1/tree/{patient_id}/comments",
-            {"treeId": tree_id, "nodeId": person_id},
-            timeout=comments_timeout,
-            token=token,
-        )
+        if index < resume_start:
+            continue
+        if index > comments_end:
+            break
+
+        comments = None
+        if person_id in bulk_comments_by_node:
+            print(f"  card {index}/{total_cards} node={person_id}: using bulk comments cache")
+            comments = bulk_comments_by_node.get(person_id) or []
+        else:
+            print(f"  card {index}/{total_cards} node={person_id}: requesting comments")
+            attempts = max(1, comments_retries + 1)
+            for attempt in range(1, attempts + 1):
+                comments = api(
+                    "POST",
+                    f"/api/v1/tree/{patient_id}/comments",
+                    {"treeId": tree_id, "nodeId": person_id},
+                    timeout=comments_timeout,
+                    token=token,
+                )
+                if isinstance(comments, list):
+                    break
+
+                if isinstance(comments, dict):
+                    bulk_candidate = {
+                        node_id: events
+                        for node_id, events in comments.items()
+                        if isinstance(events, list)
+                    }
+                    if bulk_candidate:
+                        bulk_comments_by_node.update(bulk_candidate)
+                        print(
+                            f"    detected bulk comments payload for {len(bulk_candidate)} nodes"
+                        )
+                        comments = bulk_comments_by_node.get(person_id) or []
+                        break
+
+                if attempt < attempts:
+                    err_text = comments.get("_error") if isinstance(comments, dict) else "non-list response"
+                    print(f"    retry {attempt}/{attempts - 1} after error: {err_text}")
+
+        notes_found = 0
+        attachments_found = 0
         if isinstance(comments, list):
             notes = []
             attachment_refs = []
@@ -433,9 +650,20 @@ def load_card_exports(
                 person_notes[person_id] = notes
             if attachment_refs:
                 card_attachments[person_id] = attachment_refs
+            notes_found = len(notes)
+            attachments_found = len(attachment_refs)
+        else:
+            err_text = comments.get("_error") if isinstance(comments, dict) else "non-list response"
+            print(f"    warning: comments unavailable for node={person_id}: {err_text}")
+
+        print(
+            f"    done card {index}/{total_cards}: +{notes_found} notes, +{attachments_found} attachments"
+        )
+
+        # Persist after each card so interrupted runs can resume with minimal rework.
+        write_card_progress(index, total_cards, len(person_notes), len(attachment_manifest))
         if progress_interval > 0 and index % progress_interval == 0:
             write_attachment_state(attachment_manifest, card_attachments, gedcom_ids)
-            write_card_progress(index, total_cards, len(person_notes), len(attachment_manifest))
             print(
                 f"  ... {index}/{total_cards} cards "
                 f"({len(person_notes)} with notes, {len(attachment_manifest)} attachments)"
@@ -563,6 +791,25 @@ def write_card_progress(processed_cards, total_cards, noted_cards, attachment_co
         json.dump(payload, handle, ensure_ascii=False, indent=2)
 
 
+def load_comments_resume_start(total_cards):
+    progress_path = STATE_DIR / "card_progress.json"
+    if not progress_path.exists():
+        return 1
+    try:
+        payload = load_json(progress_path)
+    except Exception:
+        return 1
+
+    processed = payload.get("processed_cards")
+    if not isinstance(processed, int):
+        return 1
+    if processed < 1:
+        return 1
+    if processed >= total_cards:
+        return total_cards
+    return processed + 1
+
+
 def load_attachment_manifest_state():
     manifest_path = STATE_DIR / "attachment_manifest.json"
     if not manifest_path.exists():
@@ -573,6 +820,28 @@ def load_attachment_manifest_state():
     if not isinstance(attachments, dict):
         raise RuntimeError("Attachment manifest state is invalid")
     return attachments
+
+
+def load_export_state():
+    state_path = STATE_DIR / "state.json"
+    if not state_path.exists():
+        raise RuntimeError("Missing state.json; run tree/comments phases first")
+    payload = load_json(state_path)
+    required = ("cards", "families", "gedcom_ids", "tree_id")
+    for key in required:
+        if key not in payload:
+            raise RuntimeError(f"state.json is missing required key: {key}")
+    return payload
+
+
+def load_optional_export_state():
+    state_path = STATE_DIR / "state.json"
+    if not state_path.exists():
+        return None
+    try:
+        return load_export_state()
+    except Exception:
+        return None
 
 
 def load_download_index():
@@ -588,14 +857,52 @@ def write_download_index(index):
         json.dump(index, handle, ensure_ascii=False, indent=2)
 
 
+def write_full_state(
+    tree_id,
+    patient_id,
+    person_nodes,
+    families,
+    gedcom_ids,
+    person_notes,
+    card_attachments,
+    attachment_manifest,
+    submitter_name,
+    config_path,
+):
+    state_path = STATE_DIR / "state.json"
+    cards = {node_id: person_nodes[node_id].get("card", {}) for node_id in sorted(person_nodes)}
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "patient_id": patient_id,
+        "tree_id": tree_id,
+        "submitter_name": submitter_name,
+        "config_path": config_path,
+        "counts": {
+            "persons": len(person_nodes),
+            "families": len(families),
+            "noted_persons": len(person_notes),
+            "attachments": len(attachment_manifest),
+        },
+        "cards": cards,
+        "person_notes": person_notes,
+        "card_attachments": card_attachments,
+        "gedcom_ids": gedcom_ids,
+        "families": families,
+        "attachment_manifest": attachment_manifest,
+    }
+    with state_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+
+
 def download_attachment(token, patient_id, record, destination_path, timeout_seconds):
     urn = record.get("download_urn")
     if not urn:
         return {"status": "skipped", "error": "no download URN"}
-    url = f"https://lk2-back.genotek.ru/api/v1/tree/{patient_id}/get-image/?urn=/{urn}"
-    request = Request(url, headers={"Authorization": f"Bearer {token}"})
-    with urlopen(request, timeout=timeout_seconds) as response:
-        data = response.read()
+    path = f"/api/v1/tree/{patient_id}/get-image/?urn=/{urn}"
+    try:
+        data = api_download_bytes(path, timeout=timeout_seconds, token=token)
+    except RuntimeError as exc:
+        return {"status": "failed", "error": str(exc)}
     if not data:
         return {"status": "failed", "error": "empty response"}
     destination_path.write_bytes(data)
@@ -626,12 +933,7 @@ def download_attachments(token, patient_id, attachment_manifest, chunk_size, pau
             }
             continue
 
-        try:
-            result = download_attachment(token, patient_id, record, local_path, timeout_seconds)
-        except HTTPError as exc:
-            result = {"status": "failed", "error": f"HTTP {exc.code}"}
-        except URLError as exc:
-            result = {"status": "failed", "error": f"URL error: {exc.reason}"}
+        result = download_attachment(token, patient_id, record, local_path, timeout_seconds)
 
         download_index[record["file_id"]] = {
             "status": result["status"],
@@ -794,26 +1096,225 @@ def write_runtime_summary(tree_id, patient_id, person_nodes, families, notes, at
         json.dump(summary, handle, ensure_ascii=False, indent=2)
 
 
+def build_export_people_from_state(state_payload):
+    cards = state_payload.get("cards") or {}
+    person_notes = state_payload.get("person_notes") or {}
+    gedcom_ids = state_payload.get("gedcom_ids") or {}
+    export_people = {}
+    for node_id, gid in gedcom_ids.items():
+        card = cards.get(node_id)
+        if not isinstance(card, dict):
+            continue
+        export_people[node_id] = build_person_record(card, gid, person_notes.get(node_id, []))
+    return export_people
+
+
+def choose_mode_interactive(args):
+    print("\nSelect run mode:")
+    print("  1) Full export (tree, comments, gedcom)")
+    print("  2) Tree only (cache and state)")
+    print("  3) Comments only")
+    print("  4) Files only")
+    print("  5) GEDCOM only from state (no API)")
+    choice = input("Mode [1]: ").strip() or "1"
+
+    args.from_state = False
+    if choice == "2":
+        args.phases = "tree"
+    elif choice == "3":
+        args.phases = "comments"
+    elif choice == "4":
+        args.phases = "files"
+    elif choice == "5":
+        args.phases = "gedcom"
+        args.from_state = True
+    else:
+        args.phases = "tree,comments,gedcom"
+
+
+def run_gedcom_from_state(args, config):
+    print("\nPhase: gedcom")
+    state_payload = load_export_state()
+    gedcom_ids = state_payload.get("gedcom_ids") or {}
+    families = state_payload.get("families") or []
+    attachment_manifest = state_payload.get("attachment_manifest") or {}
+    export_people = build_export_people_from_state(state_payload)
+
+    media_by_person = {}
+    media_records = []
+    if attachment_manifest:
+        download_index = load_download_index()
+        media_by_person, media_records = build_media_index(attachment_manifest, download_index, export_people)
+
+    submitter_name = state_payload.get("submitter_name") or config.get("submitter_name") or "Genotek Export"
+    lines = gedcom_lines(
+        export_people,
+        families,
+        gedcom_ids,
+        submitter_name,
+        media_by_person=media_by_person,
+        media_records=media_records,
+    )
+    args.output.write_text("\n".join(lines), encoding="utf-8")
+    print(f"  Wrote {args.output}")
+    print(
+        f"  {len(export_people)} persons, {len(families)} families, "
+        f"{len(media_records)} media objects"
+    )
+    print(f"  state: {STATE_DIR}")
+
+
 def main():
     args = parse_args()
     os.chdir(BASE)
     ensure_runtime_dirs()
 
+    if args.interactive:
+        choose_mode_interactive(args)
+
     if args.download_only and not args.download_files:
         args.download_files = True
 
+    phase_plan = resolve_phase_plan(args)
+    print(f"Phase plan: {', '.join(phase_plan)}")
+
+    needs_api = any(phase in {"tree", "comments", "files"} for phase in phase_plan)
     print("Loading local export config...")
-    config = load_config(args)
+    config = load_config(args, require_auth=needs_api)
     if config.get("config_path"):
         print(f"  using {config['config_path']}")
 
-    print("Logging in to Genotek...")
-    token, patient_id = login(config)
-    print(f"  OK patient={patient_id}")
+    if args.from_state and not needs_api:
+        run_gedcom_from_state(args, config)
+        return
 
-    if args.download_only:
-        print("\nResuming downloads from saved manifest state...")
-        attachment_manifest = load_attachment_manifest_state()
+    token = None
+    patient_id = config.get("patient_id")
+    if needs_api:
+        print("Logging in to Genotek...")
+        token, patient_id = login(config)
+        print(f"  OK patient={patient_id}")
+
+    state_payload = load_optional_export_state() or {}
+
+    if "tree" in phase_plan:
+        print("\nPhase: tree")
+        tree = get_tree_with_cache(token, patient_id, args.tree_timeout, refresh=args.refresh_tree)
+        tree_id = tree["data"]["treeId"]
+        person_nodes, _family_nodes, families, gedcom_ids = build_tree_model(tree)
+        print(f"  {len(person_nodes)} persons, {len(families)} families")
+
+        person_notes = state_payload.get("person_notes") or {}
+        card_attachments = state_payload.get("card_attachments") or {}
+        attachment_manifest = state_payload.get("attachment_manifest") or {}
+
+        write_attachment_state(attachment_manifest, card_attachments, gedcom_ids)
+        write_full_state(
+            tree_id,
+            patient_id,
+            person_nodes,
+            families,
+            gedcom_ids,
+            person_notes,
+            card_attachments,
+            attachment_manifest,
+            config["submitter_name"],
+            config.get("config_path"),
+        )
+        write_runtime_summary(
+            tree_id,
+            patient_id,
+            person_nodes,
+            families,
+            person_notes,
+            attachment_manifest,
+            config.get("config_path"),
+        )
+        state_payload = load_export_state()
+        print(f"  Core state saved: {STATE_DIR / 'state.json'}")
+
+    if "comments" in phase_plan:
+        print("\nPhase: comments")
+        if not state_payload:
+            state_payload = load_export_state()
+        tree_id = state_payload.get("tree_id")
+        cards = state_payload.get("cards") or {}
+        person_nodes = {node_id: {"card": card} for node_id, card in cards.items() if isinstance(card, dict)}
+        families = state_payload.get("families") or []
+        gedcom_ids = state_payload.get("gedcom_ids") or {}
+        if not tree_id or not person_nodes or not gedcom_ids:
+            raise RuntimeError("Missing tree state; run tree phase first")
+
+        resume_start = 1
+        if args.resume_comments:
+            resume_start = load_comments_resume_start(len(person_nodes))
+        if args.comments_start_index:
+            resume_start = args.comments_start_index
+        comments_end = args.comments_end_index
+
+        has_prior_comments_state = bool(state_payload.get("person_notes") or state_payload.get("attachment_manifest"))
+        if resume_start > 1 and not has_prior_comments_state:
+            print(
+                "  resume point detected but prior comments state is empty; "
+                "restarting comments from card 1 to avoid partial export"
+            )
+            resume_start = 1
+
+        person_notes, card_attachments, attachment_manifest = load_card_exports(
+            token,
+            patient_id,
+            tree_id,
+            person_nodes,
+            gedcom_ids,
+            args.comments_delay,
+            args.progress_interval,
+            args.comments_timeout,
+            args.comments_retries,
+            resume_start,
+            comments_end,
+            state_payload.get("person_notes") or {},
+            state_payload.get("card_attachments") or {},
+            state_payload.get("attachment_manifest") or {},
+        )
+        print(
+            f"  Done: {len(person_notes)} persons with notes, "
+            f"{len(attachment_manifest)} attachments discovered"
+        )
+
+        write_attachment_state(attachment_manifest, card_attachments, gedcom_ids)
+        write_full_state(
+            tree_id,
+            patient_id,
+            person_nodes,
+            families,
+            gedcom_ids,
+            person_notes,
+            card_attachments,
+            attachment_manifest,
+            config["submitter_name"],
+            config.get("config_path"),
+        )
+        write_runtime_summary(
+            tree_id,
+            patient_id,
+            person_nodes,
+            families,
+            person_notes,
+            attachment_manifest,
+            config.get("config_path"),
+        )
+        state_payload = load_export_state()
+
+    if "files" in phase_plan:
+        print("\nPhase: files")
+        if not state_payload:
+            state_payload = load_export_state()
+        attachment_manifest = (state_payload.get("attachment_manifest") or {})
+        if not attachment_manifest:
+            attachment_manifest = load_attachment_manifest_state()
+        if not attachment_manifest:
+            raise RuntimeError("Missing attachment manifest; run comments phase first")
+
         download_index = download_attachments(
             token,
             patient_id,
@@ -826,83 +1327,12 @@ def main():
         failed_count = sum(1 for item in download_index.values() if item.get("status") == "failed")
         skipped_count = sum(1 for item in download_index.values() if item.get("status") == "skipped")
         print(f"  Done: {downloaded_count} downloaded, {failed_count} failed, {skipped_count} skipped")
-        print(f"  state: {STATE_DIR}")
+
+    if "gedcom" in phase_plan:
+        run_gedcom_from_state(args, config)
         return
 
-    print("\nLoading tree...")
-    tree = load_tree(token, patient_id, args.tree_timeout)
-    tree_id = tree["data"]["treeId"]
-    person_nodes, _family_nodes, families, gedcom_ids = build_tree_model(tree)
-    print(f"  {len(person_nodes)} persons, {len(families)} families")
-
-    print("\nLoading card events...")
-    person_notes, card_attachments, attachment_manifest = load_card_exports(
-        token,
-        patient_id,
-        tree_id,
-        person_nodes,
-        gedcom_ids,
-        args.comments_delay,
-        args.progress_interval,
-        args.comments_timeout,
-    )
-    print(
-        f"  Done: {len(person_notes)} persons with notes, "
-        f"{len(attachment_manifest)} attachments discovered"
-    )
-
-    write_attachment_state(attachment_manifest, card_attachments, gedcom_ids)
-    write_runtime_summary(
-        tree_id,
-        patient_id,
-        person_nodes,
-        families,
-        person_notes,
-        attachment_manifest,
-        config.get("config_path"),
-    )
-
-    if args.manifest_only:
-        print("\nRefreshed manifest state only")
-        print(
-            f"  {len(person_nodes)} persons, {len(families)} families, "
-            f"{len(person_notes)} notes, {len(attachment_manifest)} attachments"
-        )
-        print(f"  state: {STATE_DIR}")
-        return
-
-    export_people = build_export_people(person_nodes, gedcom_ids, person_notes)
-    media_by_person = {}
-    media_records = []
-    if args.download_files:
-        print("\nDownloading attachment files...")
-        download_index = download_attachments(
-            token,
-            patient_id,
-            attachment_manifest,
-            args.download_chunk_size,
-            args.download_pause,
-            args.download_timeout,
-        )
-        media_by_person, media_records = build_media_index(attachment_manifest, download_index, export_people)
-        downloaded_count = sum(1 for item in download_index.values() if item.get("status") == "downloaded")
-        print(f"  Done: {downloaded_count} attachments downloaded")
-
-    lines = gedcom_lines(
-        export_people,
-        families,
-        gedcom_ids,
-        config["submitter_name"],
-        media_by_person=media_by_person,
-        media_records=media_records,
-    )
-    args.output.write_text("\n".join(lines), encoding="utf-8")
-
-    print(f"\nWrote {args.output}")
-    print(
-        f"  {len(export_people)} persons, {len(families)} families, "
-        f"{len(person_notes)} notes, {len(attachment_manifest)} attachments"
-    )
+    print("\nRequested phases complete")
     print(f"  state: {STATE_DIR}")
 
 
