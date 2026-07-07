@@ -14,6 +14,7 @@ It supports:
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -189,6 +190,55 @@ def parse_args():
         dest="resume_comments",
         action="store_false",
         help="Restart comments phase from the first card",
+    )
+    parser.add_argument(
+        "--dedup-dry-run",
+        action="store_true",
+        help="Analyze attachment deduplication candidates (no file changes)",
+    )
+    parser.add_argument(
+        "--dedup-report",
+        type=Path,
+        default=STATE_DIR / "dedup_dry_run.json",
+        help="Path to dedup dry-run JSON report",
+    )
+    parser.add_argument(
+        "--dedup-preview-limit",
+        type=int,
+        default=10,
+        help="How many candidate groups to print per strategy",
+    )
+    parser.add_argument(
+        "--dedup-rename",
+        action="store_true",
+        help="Rename downloaded attachments by surname/type/date pattern",
+    )
+    parser.add_argument(
+        "--dedup-rename-dry-run",
+        action="store_true",
+        help="Preview rename plan without changing files",
+    )
+    parser.add_argument(
+        "--dedup-rename-report",
+        type=Path,
+        default=STATE_DIR / "dedup_rename_plan.json",
+        help="Path to rename plan JSON report",
+    )
+    parser.add_argument(
+        "--dedup-prepare",
+        action="store_true",
+        help="Run dedup analysis + rename dry-run and save combined plan",
+    )
+    parser.add_argument(
+        "--dedup-apply",
+        action="store_true",
+        help="Run dedup analysis + rename apply and save combined plan",
+    )
+    parser.add_argument(
+        "--dedup-plan-report",
+        type=Path,
+        default=STATE_DIR / "dedup_plan.json",
+        help="Path to combined dedup+rename plan JSON report",
     )
     return parser.parse_args()
 
@@ -857,6 +907,359 @@ def write_download_index(index):
         json.dump(index, handle, ensure_ascii=False, indent=2)
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def summarize_attachment_item(file_id, record, state, local_exists):
+    return {
+        "file_id": file_id,
+        "attachment_kind": record.get("attachment_kind"),
+        "source_filename": record.get("source_filename"),
+        "download_urn": record.get("download_urn"),
+        "local_name": state.get("local_name"),
+        "local_path": state.get("local_path"),
+        "size": state.get("size"),
+        "status": state.get("status"),
+        "local_exists": local_exists,
+        "linked_gedcom_ids": record.get("linked_gedcom_ids") or [],
+        "linked_card_ids": record.get("linked_card_ids") or [],
+    }
+
+
+def run_dedup_dry_run(args):
+    print("\nPhase: dedup-dry-run")
+    attachment_manifest = load_attachment_manifest_state()
+    download_index = load_download_index()
+
+    raw_groups = defaultdict(list)
+    binary_groups = defaultdict(list)
+    total = 0
+    downloaded = 0
+
+    for file_id, record in sorted(attachment_manifest.items()):
+        total += 1
+        state = download_index.get(file_id, {})
+        local_rel = state.get("local_path")
+        local_path = BASE / local_rel if isinstance(local_rel, str) else None
+        local_exists = bool(local_path and local_path.exists())
+
+        created = record.get("created") or {}
+        raw_key = (
+            sanitize(record.get("source_filename", "")).lower(),
+            sanitize(record.get("file_type", "")).lower(),
+            sanitize(record.get("notes", "")).lower(),
+            str(created.get("who") or ""),
+            str(created.get("date") or ""),
+        )
+        raw_groups[raw_key].append(summarize_attachment_item(file_id, record, state, local_exists))
+
+        if state.get("status") == "downloaded" and local_exists:
+            downloaded += 1
+            try:
+                digest = file_sha256(local_path)
+            except OSError as exc:
+                print(f"  warning: failed to hash {local_path}: {exc}")
+                continue
+            binary_groups[digest].append(summarize_attachment_item(file_id, record, state, local_exists))
+
+    raw_candidates = []
+    for key, items in raw_groups.items():
+        if len(items) < 2:
+            continue
+        raw_candidates.append(
+            {
+                "signature": {
+                    "source_filename": key[0],
+                    "file_type": key[1],
+                    "notes": key[2],
+                    "created_who": key[3],
+                    "created_date": key[4],
+                },
+                "count": len(items),
+                "items": items,
+            }
+        )
+
+    binary_candidates = []
+    for digest, items in binary_groups.items():
+        if len(items) < 2:
+            continue
+        binary_candidates.append(
+            {
+                "sha256": digest,
+                "count": len(items),
+                "items": items,
+            }
+        )
+
+    raw_candidates.sort(key=lambda item: item["count"], reverse=True)
+    binary_candidates.sort(key=lambda item: item["count"], reverse=True)
+
+    report = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "attachment_count": total,
+        "downloaded_count": downloaded,
+        "raw_tree_candidate_groups": raw_candidates,
+        "binary_duplicate_groups": binary_candidates,
+    }
+
+    args.dedup_report.parent.mkdir(parents=True, exist_ok=True)
+    with args.dedup_report.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2)
+
+    print(
+        f"  analyzed {total} attachments ({downloaded} downloaded files for binary check)"
+    )
+    print(f"  raw-tree candidates: {len(raw_candidates)} groups")
+    print(f"  binary duplicates:   {len(binary_candidates)} groups")
+
+    preview_limit = max(0, args.dedup_preview_limit)
+    if preview_limit:
+        print("\n  top raw-tree candidate groups:")
+        for idx, group in enumerate(raw_candidates[:preview_limit], start=1):
+            sig = group["signature"]
+            print(
+                f"    {idx}. x{group['count']} "
+                f"file={sig['source_filename'] or '-'} "
+                f"created={sig['created_date'] or '-'}"
+            )
+
+        print("\n  top binary duplicate groups:")
+        for idx, group in enumerate(binary_candidates[:preview_limit], start=1):
+            print(f"    {idx}. x{group['count']} sha256={group['sha256'][:12]}...")
+
+    print(f"\n  wrote report: {args.dedup_report}")
+
+
+def created_date_tag(record):
+    created = record.get("created") or {}
+    raw = str(created.get("date") or "").strip()
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
+    if match:
+        return match.group(1)
+    return "unknown-date"
+
+
+def build_gid_surname_map(state_payload):
+    gid_map = {}
+    cards = state_payload.get("cards") or {}
+    gedcom_ids = state_payload.get("gedcom_ids") or {}
+    for node_id, gid in gedcom_ids.items():
+        card = cards.get(node_id) or {}
+        surname = first_value(card.get("surname"))
+        gid_map[gid] = slugify(surname, fallback="unknown-surname").lower()
+    return gid_map
+
+
+def resolve_single_certain_surname(record, gid_surname_map):
+    linked_gids = [gid for gid in (record.get("linked_gedcom_ids") or []) if gid]
+    if len(linked_gids) != 1:
+        return None
+    surname = gid_surname_map.get(linked_gids[0], "unknown-surname")
+    if not surname or surname == "unknown-surname":
+        return None
+    return surname
+
+
+def extract_gid_from_local_name(state):
+    local_name = (state or {}).get("local_name") or ""
+    match = re.match(r"^(I\d+)_", local_name)
+    if match:
+        return match.group(1)
+    return None
+
+
+def build_renamed_output_name(record, gid_surname_map, used_names, preferred_gid=None):
+    linked_gids = record.get("linked_gedcom_ids") or []
+    primary_gid = preferred_gid or (linked_gids[0] if linked_gids else "UNMAPPED")
+    attachment_kind = slugify(record.get("attachment_kind") or "file", fallback="file").lower()
+    base_name = attachment_basename(record)
+    surname = resolve_single_certain_surname(record, gid_surname_map)
+    extension = infer_extension(record)
+
+    parts = [primary_gid, attachment_kind, base_name]
+    if surname:
+        parts.append(surname)
+    candidate = "_".join(parts) + extension
+    suffix = 2
+    while candidate in used_names:
+        candidate = "_".join(parts + [str(suffix)]) + extension
+        suffix += 1
+    used_names.add(candidate)
+    return candidate
+
+
+def run_dedup_rename(args, dry_run):
+    print("\nPhase: dedup-rename" + (" (dry-run)" if dry_run else ""))
+    state_payload = load_export_state()
+    attachment_manifest = state_payload.get("attachment_manifest") or {}
+    download_index = load_download_index()
+    gid_surname_map = build_gid_surname_map(state_payload)
+
+    existing_names = {path.name for path in FILES_DIR.iterdir() if path.is_file()}
+    actions = []
+    renamed = 0
+    unchanged = 0
+    skipped = 0
+    merged = 0
+
+    downloaded_records = []
+    hash_by_path = {}
+    for file_id, record in sorted(attachment_manifest.items()):
+        state = download_index.get(file_id)
+        if not isinstance(state, dict) or state.get("status") != "downloaded":
+            skipped += 1
+            continue
+
+        local_rel = state.get("local_path")
+        if not isinstance(local_rel, str):
+            skipped += 1
+            continue
+        old_path = BASE / local_rel
+        if not old_path.exists() or not old_path.is_file():
+            skipped += 1
+            continue
+
+        path_key = str(old_path)
+        digest = hash_by_path.get(path_key)
+        if digest is None:
+            try:
+                digest = file_sha256(old_path)
+            except OSError as exc:
+                print(f"  warning: failed to hash {old_path}: {exc}")
+                skipped += 1
+                continue
+            hash_by_path[path_key] = digest
+
+        downloaded_records.append(
+            {
+                "file_id": file_id,
+                "record": record,
+                "state": state,
+                "old_path": old_path,
+                "digest": digest,
+            }
+        )
+
+    groups = defaultdict(list)
+    for item in downloaded_records:
+        groups[item["digest"]].append(item)
+
+    for digest, group_items in sorted(groups.items(), key=lambda item: item[0]):
+        group_items.sort(key=lambda item: (item["old_path"].name, item["file_id"]))
+        canonical = group_items[0]
+        canonical_record = canonical["record"]
+        canonical_old_path = canonical["old_path"]
+        canonical_gid = extract_gid_from_local_name(canonical["state"])
+
+        existing_names.discard(canonical_old_path.name)
+        canonical_new_name = build_renamed_output_name(
+            canonical_record,
+            gid_surname_map,
+            existing_names,
+            preferred_gid=canonical_gid,
+        )
+        canonical_new_path = FILES_DIR / canonical_new_name
+
+        for item in group_items:
+            record = item["record"]
+            state = item["state"]
+            old_path = item["old_path"]
+            file_id = item["file_id"]
+            is_canonical = file_id == canonical["file_id"]
+
+            changed = old_path.name != canonical_new_name
+            merged_to_existing = not is_canonical
+
+            action = {
+                "file_id": file_id,
+                "from": str(old_path.relative_to(BASE)),
+                "to": f"files/{canonical_new_name}",
+                "changed": changed,
+                "merged": merged_to_existing,
+                "canonical_file_id": canonical["file_id"],
+                "binary_group_size": len(group_items),
+                "attachment_kind": record.get("attachment_kind"),
+                "created_date": created_date_tag(record),
+                "surname": resolve_single_certain_surname(record, gid_surname_map) or "",
+                "sha256": digest,
+            }
+
+            if not changed and not merged_to_existing:
+                unchanged += 1
+            else:
+                if merged_to_existing:
+                    merged += 1
+                else:
+                    renamed += 1
+
+                if not dry_run:
+                    if is_canonical:
+                        if old_path != canonical_new_path:
+                            old_path.rename(canonical_new_path)
+                    else:
+                        # Remove duplicate physical file after canonical path is in place.
+                        if old_path != canonical_new_path and old_path.exists():
+                            old_path.unlink()
+
+            state["local_name"] = canonical_new_name
+            state["local_path"] = f"files/{canonical_new_name}"
+            state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            download_index[file_id] = state
+            actions.append(action)
+
+    if not dry_run:
+        write_download_index(download_index)
+
+    report = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "dry_run": dry_run,
+        "renamed_count": renamed,
+        "merged_count": merged,
+        "unchanged_count": unchanged,
+        "skipped_count": skipped,
+        "actions": actions,
+    }
+    args.dedup_rename_report.parent.mkdir(parents=True, exist_ok=True)
+    with args.dedup_rename_report.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2)
+
+    print(f"  renamed:   {renamed}")
+    print(f"  merged:    {merged}")
+    print(f"  unchanged: {unchanged}")
+    print(f"  skipped:   {skipped}")
+    print(f"  wrote report: {args.dedup_rename_report}")
+
+
+def run_dedup_combined(args, apply_rename):
+    print("\nPhase: dedup-combined" + (" (apply)" if apply_rename else " (prepare)"))
+    run_dedup_dry_run(args)
+    run_dedup_rename(args, dry_run=not apply_rename)
+
+    dedup_report = load_json(args.dedup_report)
+    rename_report = load_json(args.dedup_rename_report)
+    combined = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "apply" if apply_rename else "prepare",
+        "dedup_report_path": str(args.dedup_report),
+        "rename_report_path": str(args.dedup_rename_report),
+        "dedup": dedup_report,
+        "rename": rename_report,
+    }
+    args.dedup_plan_report.parent.mkdir(parents=True, exist_ok=True)
+    with args.dedup_plan_report.open("w", encoding="utf-8") as handle:
+        json.dump(combined, handle, ensure_ascii=False, indent=2)
+    print(f"  wrote combined plan: {args.dedup_plan_report}")
+
+
 def write_full_state(
     tree_id,
     patient_id,
@@ -1168,6 +1571,26 @@ def main():
     args = parse_args()
     os.chdir(BASE)
     ensure_runtime_dirs()
+
+    if args.dedup_prepare and args.dedup_apply:
+        raise RuntimeError("Use either --dedup-prepare or --dedup-apply, not both")
+    if args.dedup_prepare:
+        run_dedup_combined(args, apply_rename=False)
+        return
+    if args.dedup_apply:
+        run_dedup_combined(args, apply_rename=True)
+        return
+
+    if args.dedup_rename_dry_run:
+        run_dedup_rename(args, dry_run=True)
+        return
+    if args.dedup_rename:
+        run_dedup_rename(args, dry_run=False)
+        return
+
+    if args.dedup_dry_run:
+        run_dedup_dry_run(args)
+        return
 
     if args.interactive:
         choose_mode_interactive(args)

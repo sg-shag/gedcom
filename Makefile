@@ -3,7 +3,7 @@ SCRIPT := scripts/export.py
 COMMON_ARGS := --no-prompt
 EXTRA_ARGS ?=
 
-.PHONY: help tree comments files gedcom manifest full resume download-only refresh
+.PHONY: help tree comments files gedcom manifest full resume download-only refresh dedup-dry-run dedup-rename-dry-run dedup-rename dedup-prepare dedup-apply
 
 help:
 	@echo "Targets:"
@@ -16,6 +16,11 @@ help:
 	@echo "  make resume        # comments + files + gedcom"
 	@echo "  make download-only # resume downloads from manifest/index"
 	@echo "  make refresh       # force tree refresh, then comments + files + gedcom"
+	@echo "  make dedup-dry-run # analyze attachment dedup candidates (no changes)"
+	@echo "  make dedup-rename-dry-run # preview attachment rename plan"
+	@echo "  make dedup-rename  # apply attachment rename plan"
+	@echo "  make dedup-prepare # combined dry-run: dedup analysis + rename plan"
+	@echo "  make dedup-apply   # combined apply: dedup analysis + rename apply"
 	@echo ""
 	@echo "Optional: EXTRA_ARGS='--comments-start-index 1 --comments-end-index 20'"
 
@@ -45,3 +50,18 @@ download-only:
 
 refresh:
 	$(PYTHON) $(SCRIPT) $(COMMON_ARGS) --phases tree,comments,files,gedcom --download-files --refresh-tree $(EXTRA_ARGS)
+
+dedup-dry-run:
+	$(PYTHON) $(SCRIPT) --dedup-dry-run $(EXTRA_ARGS)
+
+dedup-rename-dry-run:
+	$(PYTHON) $(SCRIPT) --dedup-rename-dry-run $(EXTRA_ARGS)
+
+dedup-rename:
+	$(PYTHON) $(SCRIPT) --dedup-rename $(EXTRA_ARGS)
+
+dedup-prepare:
+	$(PYTHON) $(SCRIPT) --dedup-prepare $(EXTRA_ARGS)
+
+dedup-apply:
+	$(PYTHON) $(SCRIPT) --dedup-apply $(EXTRA_ARGS)

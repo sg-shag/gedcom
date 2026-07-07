@@ -46,9 +46,32 @@ Small utility to export a Genotek tree into `export.ged`, keep resumable state, 
 
   make refresh
 
+- Analyze attachment dedup candidates (raw metadata + binary hash, dry run):
+
+  make dedup-dry-run
+
+- Preview attachment rename plan (surname + type + created-date pattern):
+
+  make dedup-rename-dry-run
+
+- Apply attachment renaming and update download index:
+
+  make dedup-rename
+
+- Combined dry-run (dedup analysis + rename planning):
+
+  make dedup-prepare
+
+- Combined apply (dedup analysis + rename apply):
+
+  make dedup-apply
+
 ## Notes
 
 - State and resume metadata are stored in `files/.export-state/`.
+- Combined prepare/apply plan is written to `files/.export-state/dedup_plan.json` (contains both `dedup` and `rename` sections).
+- Dedup dry-run report is written to `files/.export-state/dedup_dry_run.json`.
+- Rename dry-run/apply report is written to `files/.export-state/dedup_rename_plan.json`.
 - `make` targets run with `--no-prompt`; keep credentials in `.genotek-export.json`.
 - Use `EXTRA_ARGS` to pass custom flags:
 
