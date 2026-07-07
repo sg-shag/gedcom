@@ -446,15 +446,27 @@ def sanitize(text):
     return re.sub(r"\s+", " ", (text or "").replace("\r", " ").replace("\n", " ")).strip()
 
 
+def strip_stale_object_refs(text):
+    cleaned = sanitize(text)
+    if not cleaned:
+        return ""
+
+    # Drop legacy MyHeritage object URL note fragments that are now represented by OBJE records.
+    cleaned = re.sub(
+        r"(?:\s*\|\s*)?Object:\s*File:\s*https://sites-cf\.mhcache\.com/\S+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s*\|\s*", " | ", cleaned)
+    cleaned = re.sub(r"(?:\s*\|\s*)+", " | ", cleaned).strip(" |")
+    if cleaned == "-":
+        return ""
+    return cleaned
+
+
 def is_meaningful_comment(text):
-    normalized = sanitize(text)
-    if len(normalized) < 30:
-        return False
-    if "sites-cf.mhcache.com" in normalized:
-        return False
-    if normalized.startswith(COMMENT_PREFIX_BLOCKLIST):
-        return False
-    return True
+    return bool(text)
 
 
 def first_value(value):
@@ -771,9 +783,8 @@ def build_person_record(card, person_id, notes):
     deathplace = first_value(card.get("deathplace"))
     occupation = first_value(card.get("occupation"))
 
-    note_value = " | ".join(sanitize(value) for value in notes)
-    if len(note_value) > 2000:
-        note_value = note_value[:1997] + "..."
+    cleaned_notes = [strip_stale_object_refs(value) for value in notes]
+    note_value = " | ".join(value for value in cleaned_notes if value)
 
     return {
         "id": person_id,
