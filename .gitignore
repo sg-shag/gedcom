@@ -1,1 +1,3 @@
 .genotek-export.json
+*.ged
+files/*
