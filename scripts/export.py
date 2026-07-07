@@ -192,37 +192,10 @@ def parse_args():
         help="Restart comments phase from the first card",
     )
     parser.add_argument(
-        "--dedup-dry-run",
-        action="store_true",
-        help="Analyze attachment deduplication candidates (no file changes)",
-    )
-    parser.add_argument(
-        "--dedup-report",
-        type=Path,
-        default=STATE_DIR / "dedup_dry_run.json",
-        help="Path to dedup dry-run JSON report",
-    )
-    parser.add_argument(
         "--dedup-preview-limit",
         type=int,
         default=10,
         help="How many candidate groups to print per strategy",
-    )
-    parser.add_argument(
-        "--dedup-rename",
-        action="store_true",
-        help="Rename downloaded attachments by surname/type/date pattern",
-    )
-    parser.add_argument(
-        "--dedup-rename-dry-run",
-        action="store_true",
-        help="Preview rename plan without changing files",
-    )
-    parser.add_argument(
-        "--dedup-rename-report",
-        type=Path,
-        default=STATE_DIR / "dedup_rename_plan.json",
-        help="Path to rename plan JSON report",
     )
     parser.add_argument(
         "--dedup-prepare",
@@ -935,7 +908,7 @@ def summarize_attachment_item(file_id, record, state, local_exists):
 
 
 def run_dedup_dry_run(args):
-    print("\nPhase: dedup-dry-run")
+    print("\nPhase: dedup-analysis")
     attachment_manifest = load_attachment_manifest_state()
     download_index = load_download_index()
 
@@ -1011,10 +984,6 @@ def run_dedup_dry_run(args):
         "binary_duplicate_groups": binary_candidates,
     }
 
-    args.dedup_report.parent.mkdir(parents=True, exist_ok=True)
-    with args.dedup_report.open("w", encoding="utf-8") as handle:
-        json.dump(report, handle, ensure_ascii=False, indent=2)
-
     print(
         f"  analyzed {total} attachments ({downloaded} downloaded files for binary check)"
     )
@@ -1036,7 +1005,7 @@ def run_dedup_dry_run(args):
         for idx, group in enumerate(binary_candidates[:preview_limit], start=1):
             print(f"    {idx}. x{group['count']} sha256={group['sha256'][:12]}...")
 
-    print(f"\n  wrote report: {args.dedup_report}")
+    return report
 
 
 def created_date_tag(record):
@@ -1098,7 +1067,7 @@ def build_renamed_output_name(record, gid_surname_map, used_names, preferred_gid
 
 
 def run_dedup_rename(args, dry_run):
-    print("\nPhase: dedup-rename" + (" (dry-run)" if dry_run else ""))
+    print("\nPhase: rename-plan" + (" (dry-run)" if dry_run else ""))
     state_payload = load_export_state()
     attachment_manifest = state_payload.get("attachment_manifest") or {}
     download_index = load_download_index()
@@ -1228,29 +1197,20 @@ def run_dedup_rename(args, dry_run):
         "skipped_count": skipped,
         "actions": actions,
     }
-    args.dedup_rename_report.parent.mkdir(parents=True, exist_ok=True)
-    with args.dedup_rename_report.open("w", encoding="utf-8") as handle:
-        json.dump(report, handle, ensure_ascii=False, indent=2)
-
     print(f"  renamed:   {renamed}")
     print(f"  merged:    {merged}")
     print(f"  unchanged: {unchanged}")
     print(f"  skipped:   {skipped}")
-    print(f"  wrote report: {args.dedup_rename_report}")
+    return report
 
 
 def run_dedup_combined(args, apply_rename):
     print("\nPhase: dedup-combined" + (" (apply)" if apply_rename else " (prepare)"))
-    run_dedup_dry_run(args)
-    run_dedup_rename(args, dry_run=not apply_rename)
-
-    dedup_report = load_json(args.dedup_report)
-    rename_report = load_json(args.dedup_rename_report)
+    dedup_report = run_dedup_dry_run(args)
+    rename_report = run_dedup_rename(args, dry_run=not apply_rename)
     combined = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "mode": "apply" if apply_rename else "prepare",
-        "dedup_report_path": str(args.dedup_report),
-        "rename_report_path": str(args.dedup_rename_report),
         "dedup": dedup_report,
         "rename": rename_report,
     }
@@ -1579,17 +1539,6 @@ def main():
         return
     if args.dedup_apply:
         run_dedup_combined(args, apply_rename=True)
-        return
-
-    if args.dedup_rename_dry_run:
-        run_dedup_rename(args, dry_run=True)
-        return
-    if args.dedup_rename:
-        run_dedup_rename(args, dry_run=False)
-        return
-
-    if args.dedup_dry_run:
-        run_dedup_dry_run(args)
         return
 
     if args.interactive:
