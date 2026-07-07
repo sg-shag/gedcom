@@ -8,7 +8,9 @@ Small utility to export a Genotek tree into `export.ged`, keep resumable state, 
 
    cp .genotek-export.example.json .genotek-export.json
 
-2. Edit `.genotek-export.json` with real credentials and patient info.
+2. Edit `.genotek-export.json` with real credentials.
+  `patient_id` is optional when using username/password and defaults to the current account patient after login.
+  If you run with an access token only, keep providing `patient_id` explicitly.
 
 3. Run full export:
 
