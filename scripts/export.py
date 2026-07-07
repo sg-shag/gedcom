@@ -65,6 +65,7 @@ COMMENT_PREFIX_BLOCKLIST = (
 )
 
 ATTACHMENT_EVENT_TYPES = {"file", "image"}
+DEFAULT_SUBMITTER_NAME = "Genotek Export"
 
 
 def parse_args():
@@ -238,7 +239,7 @@ def load_config(args, require_auth=True):
     password = config.get("password") or os.environ.get("GENOTEK_PASSWORD")
     token = config.get("access_token") or os.environ.get("GENOTEK_ACCESS_TOKEN")
     patient_id = config.get("patient_id") or os.environ.get("GENOTEK_PATIENT_ID")
-    submitter_name = config.get("submitter_name") or "Genotek Export"
+    submitter_name = config.get("submitter_name") or DEFAULT_SUBMITTER_NAME
 
     if token:
         return {
@@ -271,12 +272,12 @@ def load_config(args, require_auth=True):
     username = input("Genotek username: ").strip()
     password = getpass.getpass("Genotek password: ").strip()
     patient_value = input("Patient ID (leave blank to use current account patient): ").strip()
-    submitter_value = input("Submitter name [Genotek Export]: ").strip()
+    submitter_value = input(f"Submitter name [{DEFAULT_SUBMITTER_NAME}]: ").strip()
     return {
         "username": username,
         "password": password,
         "patient_id": patient_value or None,
-        "submitter_name": submitter_value or "Genotek Export",
+        "submitter_name": submitter_value or DEFAULT_SUBMITTER_NAME,
         "config_path": config.get("_config_path"),
     }
 
@@ -504,6 +505,27 @@ def pick_download_urn(record):
         if urn:
             return urn
     return None
+
+
+def build_media_title(record, person_names):
+    owners = record.get("linked_gedcom_ids") or []
+    owner_names = []
+    for owner in owners:
+        owner_name = person_names.get(owner) or owner
+        if owner_name and owner_name not in owner_names:
+            owner_names.append(owner_name)
+
+    if len(owner_names) == 1:
+        prefix = owner_names[0]
+    elif len(owner_names) == 2:
+        prefix = f"{owner_names[0]} & {owner_names[1]}"
+    elif len(owner_names) > 2:
+        prefix = ", ".join(owner_names[:3]) + f" (+{len(owner_names) - 3})"
+    else:
+        prefix = record.get("source_filename") or record.get("file_id") or "Shared attachment"
+
+    title_bits = [prefix, record.get("notes"), record.get("source_filename")]
+    return " - ".join(bit for bit in title_bits if bit)
 
 
 def infer_extension(record):
@@ -1329,31 +1351,70 @@ def build_media_index(attachment_manifest, download_index, export_people):
     media_records = []
     media_counter = 1
 
+    grouped_items = defaultdict(list)
     for file_id, state in sorted(download_index.items()):
         if state.get("status") != "downloaded":
             continue
         record = attachment_manifest.get(file_id)
         if not record:
             continue
+        local_path = state.get("local_path")
+        if not local_path:
+            continue
+        grouped_items[local_path].append(
+            {
+                "file_id": file_id,
+                "record": record,
+                "state": state,
+            }
+        )
 
-        media_id = f"M{media_counter}"
-        media_counter += 1
-        owner_gid = (record.get("linked_gedcom_ids") or ["UNMAPPED"])[0]
-        title_bits = [
-            person_names.get(owner_gid, owner_gid),
-            record.get("notes"),
-            record.get("source_filename"),
-        ]
+    for local_path, items in sorted(grouped_items.items()):
+        items.sort(key=lambda item: item["file_id"])
+        canonical = items[0]
+        canonical_record = canonical["record"]
+        combined_owners = []
+        combined_owner_names = []
+        source_names = []
+        notes = []
+
+        for item in items:
+            record = item["record"]
+            for owner in record.get("linked_gedcom_ids") or []:
+                if owner not in combined_owners:
+                    combined_owners.append(owner)
+            for owner in combined_owners:
+                owner_name = person_names.get(owner) or owner
+                if owner_name and owner_name not in combined_owner_names:
+                    combined_owner_names.append(owner_name)
+            source_name = record.get("source_filename")
+            if source_name and source_name not in source_names:
+                source_names.append(source_name)
+            note = record.get("notes")
+            if note and note not in notes:
+                notes.append(note)
+
+        if len(combined_owner_names) == 1:
+            prefix = combined_owner_names[0]
+        elif len(combined_owner_names) == 2:
+            prefix = f"{combined_owner_names[0]} & {combined_owner_names[1]}"
+        elif len(combined_owner_names) > 2:
+            prefix = ", ".join(combined_owner_names[:3]) + f" (+{len(combined_owner_names) - 3})"
+        else:
+            prefix = canonical_record.get("source_filename") or canonical_record.get("file_id") or "Shared attachment"
+
+        title_bits = [prefix, "; ".join(notes), canonical_record.get("source_filename") or " / ".join(source_names)]
         media_record = {
-            "id": media_id,
-            "file": state.get("local_path"),
-            "form": infer_extension(record).lstrip("."),
+            "id": f"M{media_counter}",
+            "file": local_path,
+            "form": infer_extension(canonical_record).lstrip("."),
             "title": " - ".join(bit for bit in title_bits if bit),
-            "owners": record.get("linked_gedcom_ids") or [],
+            "owners": combined_owners,
         }
+        media_counter += 1
         media_records.append(media_record)
         for owner in media_record["owners"]:
-            media_by_person[owner].append(media_id)
+            media_by_person[owner].append(media_record["id"])
 
     return media_by_person, media_records
 
@@ -1509,7 +1570,7 @@ def run_gedcom_from_state(args, config):
         download_index = load_download_index()
         media_by_person, media_records = build_media_index(attachment_manifest, download_index, export_people)
 
-    submitter_name = state_payload.get("submitter_name") or config.get("submitter_name") or "Genotek Export"
+    submitter_name = state_payload.get("submitter_name") or config.get("submitter_name") or DEFAULT_SUBMITTER_NAME
     lines = gedcom_lines(
         export_people,
         families,
